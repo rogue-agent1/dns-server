@@ -1,59 +1,57 @@
 #!/usr/bin/env python3
-"""DNS Server — authoritative DNS with zone file parsing and query handling."""
-import struct, socket
+"""dns_server - Minimal DNS server with hosts file."""
+import argparse, socket, struct, sys
 
-class DNSRecord:
-    def __init__(self, name, rtype, rdata, ttl=300):
-        self.name, self.rtype, self.rdata, self.ttl = name, rtype, rdata, ttl
+def parse_hosts(path):
+    hosts = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"): continue
+            parts = line.split()
+            ip = parts[0]
+            for name in parts[1:]: hosts[name.lower()] = ip
+    return hosts
 
-class Zone:
-    def __init__(self): self.records = {}
-    def add(self, name, rtype, rdata, ttl=300):
-        self.records.setdefault((name, rtype), []).append(DNSRecord(name, rtype, rdata, ttl))
-    def query(self, name, rtype):
-        return self.records.get((name, rtype), [])
-
-def encode_name(name):
-    result = b''
-    for label in name.rstrip('.').split('.'):
-        result += bytes([len(label)]) + label.encode()
-    return result + b'\x00'
-
-def build_response(query_id, questions, answers):
-    flags = 0x8180  # response, authoritative
-    header = struct.pack('>HHHHHH', query_id, flags, len(questions), len(answers), 0, 0)
-    body = b''
-    for name, rtype in questions:
-        body += encode_name(name) + struct.pack('>HH', rtype, 1)
-    for rec in answers:
-        body += encode_name(rec.name) + struct.pack('>HHIH', rec.rtype, 1, rec.ttl, len(rec.rdata))
-        if rec.rtype == 1:  # A record
-            body += socket.inet_aton(rec.rdata)
-        else:
-            body += rec.rdata.encode()
-    return header + body
-
-def parse_query(data):
-    query_id = struct.unpack('>H', data[:2])[0]
+def build_response(query, hosts):
+    if len(query) < 12: return None
+    txid = query[:2]
+    flags = b"\x81\x80"
+    qdcount = struct.unpack("!H", query[4:6])[0]
     pos = 12; labels = []
-    while data[pos] != 0:
-        length = data[pos]; labels.append(data[pos+1:pos+1+length].decode()); pos += 1 + length
-    name = '.'.join(labels); pos += 1
-    rtype = struct.unpack('>H', data[pos:pos+2])[0]
-    return query_id, name, rtype
+    while pos < len(query):
+        l = query[pos]; pos += 1
+        if l == 0: break
+        labels.append(query[pos:pos+l].decode()); pos += l
+    name = ".".join(labels).lower()
+    qtype = struct.unpack("!H", query[pos:pos+2])[0]
+    pos += 4  # qtype + qclass
+    ip = hosts.get(name)
+    if ip and qtype == 1:
+        resp = txid + flags + struct.pack("!HHH", qdcount, 1, 0) + struct.pack("!H", 0)
+        resp += query[12:pos]
+        resp += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4)
+        resp += socket.inet_aton(ip)
+        print(f"  {name} -> {ip}")
+        return resp
+    else:
+        resp = txid + b"\x81\x83" + struct.pack("!HHHH", qdcount, 0, 0, 0)
+        resp += query[12:pos]
+        print(f"  {name} -> NXDOMAIN")
+        return resp
 
-if __name__ == "__main__":
-    zone = Zone()
-    zone.add("example.com", 1, "93.184.216.34")
-    zone.add("example.com", 1, "93.184.216.35")
-    zone.add("www.example.com", 1, "93.184.216.34")
-    zone.add("mail.example.com", 1, "93.184.216.100")
-    
-    results = zone.query("example.com", 1)
-    print(f"example.com A records: {[r.rdata for r in results]}")
-    print(f"www: {[r.rdata for r in zone.query('www.example.com', 1)]}")
-    print(f"missing: {zone.query('missing.com', 1)}")
-    
-    # Encode/decode test
-    encoded = encode_name("www.example.com")
-    print(f"Encoded name: {encoded.hex()}")
+def main():
+    p = argparse.ArgumentParser(description="Mini DNS server")
+    p.add_argument("-f","--hosts", default="/etc/hosts")
+    p.add_argument("-p","--port", type=int, default=5353)
+    a = p.parse_args()
+    hosts = parse_hosts(a.hosts)
+    print(f"DNS on :{a.port} ({len(hosts)} entries)")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", a.port))
+    while True:
+        data, addr = sock.recvfrom(512)
+        resp = build_response(data, hosts)
+        if resp: sock.sendto(resp, addr)
+
+if __name__ == "__main__": main()
