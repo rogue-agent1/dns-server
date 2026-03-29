@@ -1,57 +1,55 @@
 #!/usr/bin/env python3
-"""dns_server - Minimal DNS server with hosts file."""
-import argparse, socket, struct, sys
+"""Minimal DNS server with zone files, caching, and record types."""
+import sys, struct, socket
 
-def parse_hosts(path):
-    hosts = {}
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"): continue
-            parts = line.split()
-            ip = parts[0]
-            for name in parts[1:]: hosts[name.lower()] = ip
-    return hosts
+class DNSRecord:
+    def __init__(self, name, rtype, value, ttl=300):
+        self.name, self.rtype, self.value, self.ttl = name, rtype, value, ttl
 
-def build_response(query, hosts):
-    if len(query) < 12: return None
-    txid = query[:2]
-    flags = b"\x81\x80"
-    qdcount = struct.unpack("!H", query[4:6])[0]
-    pos = 12; labels = []
-    while pos < len(query):
-        l = query[pos]; pos += 1
-        if l == 0: break
-        labels.append(query[pos:pos+l].decode()); pos += l
-    name = ".".join(labels).lower()
-    qtype = struct.unpack("!H", query[pos:pos+2])[0]
-    pos += 4  # qtype + qclass
-    ip = hosts.get(name)
-    if ip and qtype == 1:
-        resp = txid + flags + struct.pack("!HHH", qdcount, 1, 0) + struct.pack("!H", 0)
-        resp += query[12:pos]
-        resp += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4)
-        resp += socket.inet_aton(ip)
-        print(f"  {name} -> {ip}")
-        return resp
-    else:
-        resp = txid + b"\x81\x83" + struct.pack("!HHHH", qdcount, 0, 0, 0)
-        resp += query[12:pos]
-        print(f"  {name} -> NXDOMAIN")
-        return resp
+class DNSZone:
+    def __init__(self, domain): self.domain = domain; self.records = []
+    def add(self, name, rtype, value, ttl=300):
+        self.records.append(DNSRecord(name, rtype, value, ttl))
+    def query(self, name, rtype):
+        return [r for r in self.records if r.name == name and r.rtype == rtype]
+
+class DNSCache:
+    def __init__(self): self.cache = {}
+    def get(self, key): return self.cache.get(key)
+    def put(self, key, records): self.cache[key] = records
+
+class DNSServer:
+    def __init__(self): self.zones = {}; self.cache = DNSCache()
+    def add_zone(self, zone): self.zones[zone.domain] = zone
+    def resolve(self, name, rtype="A"):
+        cached = self.cache.get((name, rtype))
+        if cached: return cached, "cache"
+        for domain, zone in self.zones.items():
+            if name.endswith(domain) or name == domain:
+                results = zone.query(name, rtype)
+                if results: self.cache.put((name, rtype), results); return results, "authoritative"
+        return [], "nxdomain"
+    def encode_name(self, name):
+        parts = name.split('.'); encoded = b''
+        for p in parts: encoded += bytes([len(p)]) + p.encode()
+        return encoded + b'\x00'
 
 def main():
-    p = argparse.ArgumentParser(description="Mini DNS server")
-    p.add_argument("-f","--hosts", default="/etc/hosts")
-    p.add_argument("-p","--port", type=int, default=5353)
-    a = p.parse_args()
-    hosts = parse_hosts(a.hosts)
-    print(f"DNS on :{a.port} ({len(hosts)} entries)")
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("0.0.0.0", a.port))
-    while True:
-        data, addr = sock.recvfrom(512)
-        resp = build_response(data, hosts)
-        if resp: sock.sendto(resp, addr)
+    server = DNSServer()
+    zone = DNSZone("example.com")
+    zone.add("example.com", "A", "93.184.216.34")
+    zone.add("example.com", "AAAA", "2606:2800:220:1:248:1893:25c8:1946")
+    zone.add("example.com", "MX", "mail.example.com", 3600)
+    zone.add("example.com", "NS", "ns1.example.com")
+    zone.add("www.example.com", "A", "93.184.216.34")
+    zone.add("www.example.com", "CNAME", "example.com")
+    server.add_zone(zone)
+    queries = [("example.com","A"),("www.example.com","A"),("example.com","MX"),
+               ("example.com","AAAA"),("unknown.com","A"),("example.com","A")]
+    for name, rtype in queries:
+        results, source = server.resolve(name, rtype)
+        if results:
+            for r in results: print(f"  {name} {rtype} -> {r.value} (TTL={r.ttl}, {source})")
+        else: print(f"  {name} {rtype} -> {source}")
 
 if __name__ == "__main__": main()

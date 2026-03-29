@@ -1,11 +1,9 @@
-# dns-server
+# DNS Server
 
-Minimal DNS server that resolves from a hosts file
+DNS Server — zero-dependency Python implementation.
 
 ## Usage
 
 ```bash
-python3 dns_server.py --help
+python3 dns_server.py
 ```
-
-Zero dependencies. Python 3.8+.
